@@ -3,7 +3,9 @@ name: CI
 on:
   push:
     branches: [main]
+    paths-ignore: [README.md]
   pull_request:
+    paths-ignore: [README.md]
   workflow_dispatch:
   # docker-publish.yml gates the image on this suite via `uses: ./.github/workflows/ci.yml`.
   workflow_call:
