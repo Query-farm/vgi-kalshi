@@ -6,6 +6,12 @@ import json
 import re
 from pathlib import Path
 
+from vgi_kalshi.account import (
+    MarginFillsFunction,
+    PortfolioFillsFunction,
+    PortfolioPositionsFunction,
+    PortfolioSettlementsFunction,
+)
 from vgi_kalshi.historical import (
     HistoricalCandlesticksFunction,
     HistoricalCutoffFunction,
@@ -42,7 +48,15 @@ BLENDED = [
 
 #: Cursor-paged endpoints. These are stateful scans: they emit one API page per
 #: tick so a LIMIT stops early, which a blended function cannot do.
-PAGED_SCANS = [MarketsFunction, EventsFunction, HistoricalMarketsFunction]
+PAGED_SCANS = [
+    MarketsFunction,
+    EventsFunction,
+    HistoricalMarketsFunction,
+    PortfolioPositionsFunction,
+    MarginFillsFunction,
+    PortfolioFillsFunction,
+    PortfolioSettlementsFunction,
+]
 
 
 class TestBlendedRegistration:
@@ -87,7 +101,13 @@ class TestPagedScans:
         classified = {f.Meta.name for f in BLENDED} | {f.Meta.name for f in PAGED_SCANS}
         scans = {"all_series", "all_exchange_status", "all_historical_cutoff"}
         # One-shot account reads: a single unpaged GET each, nothing to blend or resume.
-        scans |= {"margin_positions", "margin_balance", "margin_risk", "margin_funding_history"}
+        scans |= {
+            "margin_positions",
+            "margin_balance",
+            "margin_risk",
+            "margin_funding_history",
+            "portfolio_balance",
+        }
         assert {f.Meta.name for f in schema.functions} == classified | scans
         assert not ({f.Meta.name for f in BLENDED} & {f.Meta.name for f in PAGED_SCANS})
 
@@ -114,6 +134,11 @@ class TestCatalogShape:
             "margin_balance",
             "margin_risk",
             "margin_funding_history",
+            "margin_fills",
+            "portfolio_positions",
+            "portfolio_fills",
+            "portfolio_settlements",
+            "portfolio_balance",
         }
         assert not any(n.startswith("kalshi_") for n in names)
 

@@ -41,9 +41,19 @@ class TestNoWriteVerbs:
         users = sorted(path.name for path in PACKAGE.rglob("*.py") if "httpx" in path.read_text())
         assert users == ["kalshi_api.py"], users
 
-    def test_no_portfolio_or_order_paths(self) -> None:
-        """No credentialed endpoint families are reachable from this worker."""
-        forbidden = ("/portfolio", "/order_groups", "/api_keys", "/margin/orders")
+    def test_no_order_or_key_paths(self) -> None:
+        """Order entry and key management are unreachable from this worker.
+
+        The account reads under ``/portfolio`` (positions, fills, settlements,
+        balance) are allowed and pinned below; order entry beside them is not.
+        """
+        forbidden = (
+            "/portfolio/orders",
+            "/portfolio/order_groups",
+            "/order_groups",
+            "/api_keys",
+            "/margin/orders",
+        )
         for path in PACKAGE.rglob("*.py"):
             text = path.read_text()
             for fragment in forbidden:
@@ -51,23 +61,40 @@ class TestNoWriteVerbs:
 
 
 class TestAccountPathsArePinned:
-    """The account surface is exactly four signed reads of fixed paths.
+    """The account surface is exactly nine signed reads of fixed paths.
 
-    Credentialed perps endpoints sit beside order entry under ``/margin``
-    (``/margin/orders``, ``/margin/order_groups``, ``.../exit_trigger``). Any
-    ``/margin/`` path in the source must be one of the allowlisted reads, so a
-    new one cannot slip in without this list changing in review.
+    Credentialed endpoints sit beside order entry under ``/margin`` (``/margin/orders``,
+    ``/margin/order_groups``, ``.../exit_trigger``) and ``/portfolio`` (``/portfolio/orders``,
+    ``/portfolio/order_groups``). Any ``/margin/`` or ``/portfolio/`` path in the source must be one
+    of the allowlisted reads, so a new one cannot slip in without this list changing in review.
     """
 
-    ALLOWED = {"/margin/positions", "/margin/balance", "/margin/risk", "/margin/funding_history"}
+    ALLOWED = {
+        "/margin/positions",
+        "/margin/balance",
+        "/margin/risk",
+        "/margin/funding_history",
+        "/margin/fills",
+        "/portfolio/positions",
+        "/portfolio/fills",
+        "/portfolio/settlements",
+        "/portfolio/balance",
+    }
 
-    def test_only_allowlisted_margin_paths_appear(self) -> None:
+    def test_only_allowlisted_account_paths_appear(self) -> None:
         import re
 
         found: set[str] = set()
         for path in PACKAGE.rglob("*.py"):
-            found |= set(re.findall(r"[\"'](/margin/[A-Za-z_/{}]*)", path.read_text()))
-        assert found <= self.ALLOWED, f"unexpected /margin paths: {sorted(found - self.ALLOWED)}"
+            found |= set(re.findall(r"[\"'](/(?:margin|portfolio)/[A-Za-z_/{}]*)", path.read_text()))
+        assert found <= self.ALLOWED, f"unexpected account paths: {sorted(found - self.ALLOWED)}"
+
+    def test_bare_portfolio_prefix_never_appears(self) -> None:
+        """A bare '/portfolio' literal could be joined into any sub-path at runtime; full paths only."""
+        for path in PACKAGE.rglob("*.py"):
+            text = path.read_text()
+            assert '"/portfolio"' not in text and "'/portfolio'" not in text, path.name
+            assert '"/portfolio/"' not in text and "'/portfolio/'" not in text, path.name
 
     def test_the_allowlist_matches_the_api_module(self) -> None:
         from vgi_kalshi.kalshi_api import ACCOUNT_PATHS

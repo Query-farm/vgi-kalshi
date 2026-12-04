@@ -261,6 +261,13 @@ class TestPushdownCoverage:
         "margin_balance",
         "margin_risk",
         "margin_funding_history",
+        "margin_fills",
+        # Portfolio reads filter by named arguments (ticker, event_ticker, min_ts/max_ts) for the
+        # same reason: they are the key holder's own few rows.
+        "portfolio_positions",
+        "portfolio_fills",
+        "portfolio_settlements",
+        "portfolio_balance",
     }
 
     def test_every_filterable_endpoint_pushes(self) -> None:

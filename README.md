@@ -21,8 +21,9 @@
 
 [Kalshi](https://kalshi.com) prediction-market data as ordinary DuckDB tables: markets,
 order books, candlesticks, trades, events, and the series catalog. Kalshi's market-data
-surface is public, so no credentials are needed. The worker is read-only and exposes none of
-the portfolio, order, or account endpoints.
+surface is public, so no credentials are needed. The worker is read-only: with a Kalshi API key
+it can also read the key holder's own account (`margin_*` for perps, `portfolio_*` for event
+contracts), as signed GETs of a fixed allowlist. Order entry is never exposed.
 
 <p align="center">
   <a href="https://query.farm/products/orchard/connectors/kalshi/">
@@ -46,7 +47,7 @@ LOAD vgi FROM query_farm;
 
 ATTACH 'kalshi' AS kalshi (
   TYPE vgi,
-  LOCATION 'uvx --from git+https://github.com/Query-farm/vgi-kalshi@v1.5.1 vgi-kalshi'
+  LOCATION 'uvx --from git+https://github.com/Query-farm/vgi-kalshi@v1.6.0 vgi-kalshi'
 );
 
 -- The series catalog returns the whole exchange in one response.

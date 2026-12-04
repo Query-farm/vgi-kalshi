@@ -851,10 +851,28 @@ def series_list(
 # Kalshi's perpetual futures live under ``/margin``. Market data there is public
 # (vgi-perps serves it); these four are the account side. Every one is a GET of
 # a fixed path with no caller-supplied path segment, so there is nothing for a
-# hostile value to traverse. The read-only guard pins this set.
+# hostile value to traverse. The read-only guard pins this set. (``/margin/fills``,
+# your own executions, is paged and served through ``account_page`` below.)
 
-#: The only credentialed paths this worker may call.
-ACCOUNT_PATHS = frozenset({"/margin/positions", "/margin/balance", "/margin/risk", "/margin/funding_history"})
+#: The only credentialed paths this worker may call: five perps reads and four event-contract portfolio
+#: reads. All are GETs of fixed paths. Order entry (``/portfolio/orders``, ``/margin/orders``, order
+#: groups) and key management stay out; the read-only guard test pins this exact set.
+ACCOUNT_PATHS = frozenset(
+    {
+        "/margin/positions",
+        "/margin/balance",
+        "/margin/risk",
+        "/margin/funding_history",
+        "/margin/fills",
+        "/portfolio/positions",
+        "/portfolio/fills",
+        "/portfolio/settlements",
+        "/portfolio/balance",
+    }
+)
+
+#: Page size for the paged portfolio reads (Kalshi accepts up to 1000; smaller pages keep ticks short).
+PORTFOLIO_PAGE_LIMIT = 200
 
 
 class KalshiCredentialsRequired(RuntimeError):
@@ -862,7 +880,7 @@ class KalshiCredentialsRequired(RuntimeError):
 
     def __init__(self, function: str) -> None:
         super().__init__(
-            f"{function} reads your own Kalshi perps account and needs an API key: "
+            f"{function} reads your own Kalshi account and needs an API key: "
             "CREATE SECRET (TYPE kalshi, key_id '...', private_key '...') first. "
             "A read-only key is enough and is the right kind to use."
         )
@@ -940,3 +958,38 @@ def margin_funding_history(
         credentials=credentials,
     )
     return list(body.get("funding_history") or [])
+
+
+# --------------------------------------------------------------------------
+# Event-contract portfolio reads — signed, read-only, the key holder's own data
+# --------------------------------------------------------------------------
+
+
+def account_page(
+    path: str,
+    key: str,
+    params: dict[str, Any] | None,
+    *,
+    cursor: str | None,
+    function: str,
+    credentials: Credentials | None,
+    client: httpx.Client | None = None,
+    page_limit: int = PORTFOLIO_PAGE_LIMIT,
+) -> tuple[list[dict[str, Any]], str | None]:
+    """One signed page of an allowlisted, cursor-paged account read. Never sent unsigned, never cached."""
+    if path not in ACCOUNT_PATHS:  # pragma: no cover - a programming error, not an input
+        raise ValueError(f"{path} is not an allowlisted account path")
+    if credentials is None:
+        raise KalshiCredentialsRequired(function)
+    return page(
+        path, key, params, cursor=cursor, client=client, credentials=credentials, page_limit=page_limit
+    )
+
+
+def portfolio_balance(
+    *, client: httpx.Client | None = None, credentials: Credentials | None = None
+) -> dict[str, Any]:
+    """Cash balance and value of open event-contract positions."""
+    return _account_get(
+        "/portfolio/balance", None, function="portfolio_balance", client=client, credentials=credentials
+    )

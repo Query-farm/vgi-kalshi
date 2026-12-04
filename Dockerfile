@@ -8,7 +8,7 @@
 # syntax=docker/dockerfile:1
 FROM python:3.14-slim
 
-ARG VERSION=1.5.1
+ARG VERSION=1.6.0
 ARG GIT_COMMIT=unknown
 ARG SOURCE_URL=https://github.com/Query-farm/vgi-kalshi
 

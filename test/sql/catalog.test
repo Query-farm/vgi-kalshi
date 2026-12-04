@@ -36,12 +36,17 @@ historical_candlesticks
 historical_markets
 historical_trades
 margin_balance
+margin_fills
 margin_funding_history
 margin_positions
 margin_risk
 market
 markets
 orderbook
+portfolio_balance
+portfolio_fills
+portfolio_positions
+portfolio_settlements
 trades
 
 # An unknown auth mode is rejected at ATTACH rather than read as 'auto'.

@@ -30,15 +30,27 @@ from vgi_rpc.rpc import OutputCollector
 from vgi_kalshi import auth
 from vgi_kalshi import kalshi_api as api
 from vgi_kalshi.meta import docs, examples
+from vgi_kalshi.paging import PagedScanState, _frozen_query
+from vgi_kalshi.pushdown import build_filtered
 from vgi_kalshi.schemas import (
     MARGIN_BALANCE_SCHEMA,
+    MARGIN_FILL_SCHEMA,
     MARGIN_FUNDING_SCHEMA,
     MARGIN_POSITION_SCHEMA,
     MARGIN_RISK_SCHEMA,
+    PORTFOLIO_BALANCE_SCHEMA,
+    PORTFOLIO_FILL_SCHEMA,
+    PORTFOLIO_POSITION_SCHEMA,
+    PORTFOLIO_SETTLEMENT_SCHEMA,
     batch_from_rows,
     flatten_margin_balance,
+    flatten_margin_fills,
     flatten_margin_funding,
     flatten_margin_risk,
+    flatten_portfolio_balance,
+    flatten_portfolio_fills,
+    flatten_portfolio_positions,
+    flatten_portfolio_settlements,
 )
 
 #: Shared by every account function's documentation.
@@ -383,9 +395,506 @@ class MarginFundingHistoryFunction(TableFunctionGenerator[MarginFundingArgs, Non
         out.finish()
 
 
+# --------------------------------------------------------------------------
+# Event-contract portfolio: positions, fills, settlements, balance
+# --------------------------------------------------------------------------
+#
+# The same rules as the perps reads above: signed GETs of allowlisted paths, the key holder's own data,
+# nothing cached. Positions, fills and settlements are cursor-paged, so they are scans (one page per
+# tick, cursor in scan state) like markets(); balance is a single response.
+
+_PORTFOLIO_NOTE = (
+    "\n\n### Units\n\nMoney columns are dollars. Kalshi sends some of these as integer cents; they are "
+    "converted. Counts are contracts (fixed-point, so fractional contracts are representable)."
+)
+
+_SETTLEMENT_STATUSES = ("", "all", "settled", "unsettled")
+
+
+def _emit_account_page(
+    params: ProcessParams[Any],
+    state: PagedScanState,
+    out: OutputCollector,
+    *,
+    path: str,
+    key: str,
+    query: dict[str, Any],
+    function: str,
+    flatten: Any,
+    fixed_schema: pa.Schema,
+) -> None:
+    """One signed page into one batch; the cursor is remembered for the next tick."""
+    if state.done:
+        out.finish()
+        return
+    query = _frozen_query(state, query)
+    rows, cursor = api.account_page(
+        path,
+        key,
+        query,
+        cursor=state.cursor or None,
+        function=function,
+        credentials=_credentials(params, function),
+    )
+    state.cursor = cursor or ""
+    state.done = cursor is None
+    batch, _ = build_filtered(params, flatten(rows), fixed_schema)
+    out.emit(batch)
+
+
+def _epoch(value: int) -> int | None:
+    """0 is the "not supplied" sentinel for an epoch-second bound."""
+    return value or None
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PortfolioPositionsArgs:
+    """``portfolio_positions()`` with optional market/event and settlement filters."""
+
+    ticker: Annotated[str, Arg("ticker", doc="Only this market ticker (default: all)", default="")] = ""
+    event_ticker: Annotated[
+        str, Arg("event_ticker", doc="Only markets of this event, e.g. 'KXAAAGASW-26NOV23'", default="")
+    ] = ""
+    settlement_status: Annotated[
+        str,
+        Arg(
+            "settlement_status",
+            doc="'unsettled' (Kalshi's default), 'settled' or 'all'",
+            default="",
+        ),
+    ] = ""
+
+
+@init_single_worker
+class PortfolioPositionsFunction(TableFunctionGenerator[PortfolioPositionsArgs, PagedScanState]):
+    """Your event-contract positions, one row per market."""
+
+    FIXED_SCHEMA: ClassVar[pa.Schema] = PORTFOLIO_POSITION_SCHEMA
+
+    class Meta:
+        name = "portfolio_positions"
+        description = (
+            "Your Kalshi event-contract positions: side, contracts, cost, P&L, fees (needs an API key)"
+        )
+        categories = ["account"]
+        required_secrets = [SecretLookupEntry(secret_type=auth.SECRET_TYPE)]
+        projection_pushdown = True
+        tags = docs(
+            category="account",
+            result_schema=PORTFOLIO_POSITION_SCHEMA,
+            llm=(
+                "The caller's own positions in Kalshi event contracts (not perps), one row per market: "
+                "signed position (positive = YES, negative = NO), side, contracts, cost basis, "
+                "realized P&L and fees. "
+                "Unsettled positions by default; settlement_status => 'all' or 'settled' for others. "
+                "Requires a `kalshi` API-key secret."
+            ),
+            md=(
+                "Your Kalshi event-contract positions. Kalshi signs the position: positive is YES held, "
+                "negative is NO held; `side` and `contracts` spell that out." + _PORTFOLIO_NOTE + _KEY_NOTE
+            ),
+            example_queries=examples(
+                (
+                    "Open event-contract positions",
+                    "SELECT ticker, side, contracts, market_exposure, fees_paid "
+                    "FROM kalshi.main.portfolio_positions()",
+                ),
+                (
+                    "Positions in one weekly gas event",
+                    "SELECT ticker, side, contracts, market_exposure "
+                    "FROM kalshi.main.portfolio_positions(event_ticker => 'KXAAAGASW-26NOV23')",
+                ),
+            ),
+        )
+        examples = [
+            FunctionExample(
+                sql=(
+                    "SELECT ticker, side, contracts, market_exposure, fees_paid "
+                    "FROM kalshi.main.portfolio_positions()"
+                ),
+                description="Open event-contract positions",
+            ),
+        ]
+
+    @classmethod
+    def on_bind(cls, params: BindParams[PortfolioPositionsArgs]) -> BindResponse:
+        if params.args.settlement_status not in _SETTLEMENT_STATUSES:
+            raise ValueError("settlement_status must be 'all', 'settled' or 'unsettled'")
+        return BindResponse(output_schema=cls.FIXED_SCHEMA)
+
+    @classmethod
+    def initial_state(cls, params: ProcessParams[PortfolioPositionsArgs]) -> PagedScanState:
+        return PagedScanState()
+
+    @classmethod
+    def process(
+        cls, params: ProcessParams[PortfolioPositionsArgs], state: PagedScanState, out: OutputCollector
+    ) -> None:
+        a = params.args
+        _emit_account_page(
+            params,
+            state,
+            out,
+            path="/portfolio/positions",
+            key="market_positions",
+            query={
+                "ticker": a.ticker or None,
+                "event_ticker": a.event_ticker or None,
+                "settlement_status": a.settlement_status or None,
+            },
+            function="portfolio_positions",
+            flatten=flatten_portfolio_positions,
+            fixed_schema=cls.FIXED_SCHEMA,
+        )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PortfolioFillsArgs:
+    """``portfolio_fills()`` with optional market and time bounds."""
+
+    ticker: Annotated[str, Arg("ticker", doc="Only fills in this market (default: all)", default="")] = ""
+    min_ts: Annotated[int, Arg("min_ts", doc="Only fills at or after this epoch second", default=0, ge=0)] = 0
+    max_ts: Annotated[
+        int, Arg("max_ts", doc="Only fills at or before this epoch second", default=0, ge=0)
+    ] = 0
+
+
+@init_single_worker
+class PortfolioFillsFunction(TableFunctionGenerator[PortfolioFillsArgs, PagedScanState]):
+    """Your fills, newest first."""
+
+    FIXED_SCHEMA: ClassVar[pa.Schema] = PORTFOLIO_FILL_SCHEMA
+
+    class Meta:
+        name = "portfolio_fills"
+        description = "Your Kalshi fills: side, action, contracts, price, fee (needs an API key)"
+        categories = ["account"]
+        required_secrets = [SecretLookupEntry(secret_type=auth.SECRET_TYPE)]
+        projection_pushdown = True
+        tags = docs(
+            category="account",
+            result_schema=PORTFOLIO_FILL_SCHEMA,
+            llm=(
+                "The caller's own executed fills on Kalshi, newest first: market, side ('yes'/'no'), action "
+                "('buy'/'sell'), contracts, the price of the side traded, and the fee. One order can fill in "
+                "several rows. Requires a `kalshi` API-key secret."
+            ),
+            md=(
+                "Every fill on your account. `price` is what you paid or received per contract for the side "
+                "you traded, so a NO buy at 83¢ shows price 0.83 and yes_price 0.17."
+                + _PORTFOLIO_NOTE
+                + _KEY_NOTE
+            ),
+            example_queries=examples(
+                (
+                    "Recent fills",
+                    "SELECT created_time, ticker, action, side, count, price, fee "
+                    "FROM kalshi.main.portfolio_fills() LIMIT 20",
+                ),
+                (
+                    "Average price and total fees per market",
+                    "SELECT ticker, side, sum(count) AS contracts, "
+                    "sum(price * count) / sum(count) AS avg_price, "
+                    "sum(fee) AS fees FROM kalshi.main.portfolio_fills() WHERE action = 'buy' GROUP BY ALL",
+                ),
+            ),
+        )
+        examples = [
+            FunctionExample(
+                sql=(
+                    "SELECT created_time, ticker, action, side, count, price, fee "
+                    "FROM kalshi.main.portfolio_fills() LIMIT 20"
+                ),
+                description="Recent fills",
+            ),
+        ]
+
+    @classmethod
+    def on_bind(cls, params: BindParams[PortfolioFillsArgs]) -> BindResponse:
+        return BindResponse(output_schema=cls.FIXED_SCHEMA)
+
+    @classmethod
+    def initial_state(cls, params: ProcessParams[PortfolioFillsArgs]) -> PagedScanState:
+        return PagedScanState()
+
+    @classmethod
+    def process(
+        cls, params: ProcessParams[PortfolioFillsArgs], state: PagedScanState, out: OutputCollector
+    ) -> None:
+        a = params.args
+        _emit_account_page(
+            params,
+            state,
+            out,
+            path="/portfolio/fills",
+            key="fills",
+            query={"ticker": a.ticker or None, "min_ts": _epoch(a.min_ts), "max_ts": _epoch(a.max_ts)},
+            function="portfolio_fills",
+            flatten=flatten_portfolio_fills,
+            fixed_schema=cls.FIXED_SCHEMA,
+        )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class MarginFillsArgs:
+    """``margin_fills()`` with optional market, time and subaccount bounds."""
+
+    ticker: Annotated[str, Arg("ticker", doc="Only fills in this perp market (default: all)", default="")] = (
+        ""
+    )
+    min_ts: Annotated[int, Arg("min_ts", doc="Only fills at or after this epoch second", default=0, ge=0)] = 0
+    max_ts: Annotated[
+        int, Arg("max_ts", doc="Only fills at or before this epoch second", default=0, ge=0)
+    ] = 0
+    subaccount: Annotated[
+        int, Arg("subaccount", doc="Only this subaccount number (default -1: all)", default=-1, ge=-1, le=255)
+    ] = -1
+
+
+@init_single_worker
+class MarginFillsFunction(TableFunctionGenerator[MarginFillsArgs, PagedScanState]):
+    """Your perps fills, newest first."""
+
+    FIXED_SCHEMA: ClassVar[pa.Schema] = MARGIN_FILL_SCHEMA
+
+    class Meta:
+        name = "margin_fills"
+        description = "Your Kalshi perps fills: side, contracts, price, realized P&L, fee (needs an API key)"
+        categories = ["account"]
+        required_secrets = [SecretLookupEntry(secret_type=auth.SECRET_TYPE)]
+        projection_pushdown = True
+        tags = docs(
+            category="account",
+            result_schema=MARGIN_FILL_SCHEMA,
+            llm=(
+                "The caller's own executed fills on Kalshi perpetual futures, newest first: market, side "
+                "('bid' = bought, 'ask' = sold) with a derived action ('buy'/'sell'), contracts, price per "
+                "contract, the entry price and realized P&L Kalshi booked, and the fee. One order can "
+                "fill in several rows. Requires a `kalshi` API-key secret."
+            ),
+            md=(
+                "Every perps execution on your account. Kalshi has no market filter on this endpoint, so "
+                "`ticker` is applied by the worker after each page; `min_ts`/`max_ts` (epoch seconds) are "
+                "sent to Kalshi. Prices are dollars per contract, as Kalshi quotes them." + _KEY_NOTE
+            ),
+            example_queries=examples(
+                (
+                    "Recent perps fills",
+                    "SELECT created_time, ticker, action, count, price, fee "
+                    "FROM kalshi.main.margin_fills() LIMIT 20",
+                ),
+                (
+                    "Today's natural-gas perp fills",
+                    "SELECT created_time, action, count, price, realized_pnl, fee "
+                    "FROM kalshi.main.margin_fills(ticker => 'KXHHGASFUTURE', "
+                    "min_ts => epoch(current_date)::BIGINT) ORDER BY created_time",
+                ),
+                (
+                    "Volume-weighted price and fees per order",
+                    "SELECT order_id, any_value(action) AS action, sum(count) AS contracts, "
+                    "sum(price * count) / sum(count) AS avg_price, sum(fee) AS fees "
+                    "FROM kalshi.main.margin_fills() GROUP BY order_id",
+                ),
+            ),
+        )
+        examples = [
+            FunctionExample(
+                sql=(
+                    "SELECT created_time, ticker, action, count, price, fee "
+                    "FROM kalshi.main.margin_fills() LIMIT 20"
+                ),
+                description="Recent perps fills",
+            ),
+        ]
+
+    @classmethod
+    def on_bind(cls, params: BindParams[MarginFillsArgs]) -> BindResponse:
+        return BindResponse(output_schema=cls.FIXED_SCHEMA)
+
+    @classmethod
+    def initial_state(cls, params: ProcessParams[MarginFillsArgs]) -> PagedScanState:
+        return PagedScanState()
+
+    @classmethod
+    def process(
+        cls, params: ProcessParams[MarginFillsArgs], state: PagedScanState, out: OutputCollector
+    ) -> None:
+        a = params.args
+
+        def flatten(rows: list[dict[str, Any]]) -> list[dict[str, Any]]:
+            return flatten_margin_fills([r for r in rows if not a.ticker or r.get("ticker") == a.ticker])
+
+        _emit_account_page(
+            params,
+            state,
+            out,
+            path="/margin/fills",
+            key="fills",
+            query={
+                "min_ts": _epoch(a.min_ts),
+                "max_ts": _epoch(a.max_ts),
+                "subaccount": _subaccount(a.subaccount),
+            },
+            function="margin_fills",
+            flatten=flatten,
+            fixed_schema=cls.FIXED_SCHEMA,
+        )
+
+
+@dataclass(slots=True, frozen=True, kw_only=True)
+class PortfolioSettlementsArgs:
+    """``portfolio_settlements()`` with optional market/event and time bounds."""
+
+    ticker: Annotated[str, Arg("ticker", doc="Only this market ticker (default: all)", default="")] = ""
+    event_ticker: Annotated[str, Arg("event_ticker", doc="Only markets of this event", default="")] = ""
+    min_ts: Annotated[
+        int, Arg("min_ts", doc="Only settlements at or after this epoch second", default=0, ge=0)
+    ] = 0
+    max_ts: Annotated[
+        int, Arg("max_ts", doc="Only settlements at or before this epoch second", default=0, ge=0)
+    ] = 0
+
+
+@init_single_worker
+class PortfolioSettlementsFunction(TableFunctionGenerator[PortfolioSettlementsArgs, PagedScanState]):
+    """What your settled markets paid, newest first."""
+
+    FIXED_SCHEMA: ClassVar[pa.Schema] = PORTFOLIO_SETTLEMENT_SCHEMA
+
+    class Meta:
+        name = "portfolio_settlements"
+        description = (
+            "Your settled Kalshi markets: result, contracts held, cost, payout, P&L (needs an API key)"
+        )
+        categories = ["account"]
+        required_secrets = [SecretLookupEntry(secret_type=auth.SECRET_TYPE)]
+        projection_pushdown = True
+        tags = docs(
+            category="account",
+            result_schema=PORTFOLIO_SETTLEMENT_SCHEMA,
+            llm=(
+                "The caller's own settled Kalshi markets, newest first: outcome, YES and NO contracts "
+                "held at "
+                "settlement, what they cost, what was paid out, fees, and the derived P&L. "
+                "Requires a `kalshi` API-key secret."
+            ),
+            md=(
+                "One row per market you held when it settled. `revenue` is the payout in dollars "
+                "(Kalshi sends "
+                "cents); `pnl` = revenue - costs - fees." + _PORTFOLIO_NOTE + _KEY_NOTE
+            ),
+            example_queries=examples(
+                (
+                    "Recent settlements with P&L",
+                    "SELECT settled_time, ticker, market_result, revenue, pnl "
+                    "FROM kalshi.main.portfolio_settlements() LIMIT 20",
+                ),
+                (
+                    "P&L by event",
+                    "SELECT event_ticker, sum(pnl) AS pnl "
+                    "FROM kalshi.main.portfolio_settlements() GROUP BY 1",
+                ),
+            ),
+        )
+        examples = [
+            FunctionExample(
+                sql=(
+                    "SELECT settled_time, ticker, market_result, revenue, pnl "
+                    "FROM kalshi.main.portfolio_settlements() LIMIT 20"
+                ),
+                description="Recent settlements with P&L",
+            ),
+        ]
+
+    @classmethod
+    def on_bind(cls, params: BindParams[PortfolioSettlementsArgs]) -> BindResponse:
+        return BindResponse(output_schema=cls.FIXED_SCHEMA)
+
+    @classmethod
+    def initial_state(cls, params: ProcessParams[PortfolioSettlementsArgs]) -> PagedScanState:
+        return PagedScanState()
+
+    @classmethod
+    def process(
+        cls, params: ProcessParams[PortfolioSettlementsArgs], state: PagedScanState, out: OutputCollector
+    ) -> None:
+        a = params.args
+        _emit_account_page(
+            params,
+            state,
+            out,
+            path="/portfolio/settlements",
+            key="settlements",
+            query={
+                "ticker": a.ticker or None,
+                "event_ticker": a.event_ticker or None,
+                "min_ts": _epoch(a.min_ts),
+                "max_ts": _epoch(a.max_ts),
+            },
+            function="portfolio_settlements",
+            flatten=flatten_portfolio_settlements,
+            fixed_schema=cls.FIXED_SCHEMA,
+        )
+
+
+@init_single_worker
+class PortfolioBalanceFunction(TableFunctionGenerator[None, None]):
+    """Your cash balance and open-position value."""
+
+    FIXED_SCHEMA: ClassVar[pa.Schema] = PORTFOLIO_BALANCE_SCHEMA
+
+    class Meta:
+        name = "portfolio_balance"
+        description = "Your Kalshi cash balance and open-position value (needs an API key)"
+        categories = ["account"]
+        required_secrets = [SecretLookupEntry(secret_type=auth.SECRET_TYPE)]
+        projection_pushdown = True
+        tags = docs(
+            category="account",
+            result_schema=PORTFOLIO_BALANCE_SCHEMA,
+            llm=(
+                "One row: the caller's Kalshi cash balance and the current value of open event-contract "
+                "positions, in dollars. Requires a `kalshi` API-key secret."
+            ),
+            md="Your Kalshi cash and portfolio value, in dollars (Kalshi sends cents; converted)."
+            + _KEY_NOTE,
+            example_queries=examples(
+                (
+                    "Cash and portfolio value",
+                    "SELECT balance, portfolio_value FROM kalshi.main.portfolio_balance()",
+                ),
+                (
+                    "Total account value",
+                    "SELECT balance + portfolio_value AS total FROM kalshi.main.portfolio_balance()",
+                ),
+            ),
+        )
+        examples = [
+            FunctionExample(
+                sql="SELECT balance, portfolio_value FROM kalshi.main.portfolio_balance()",
+                description="Cash and portfolio value",
+            ),
+        ]
+
+    @classmethod
+    def on_bind(cls, params: BindParams[None]) -> BindResponse:
+        return BindResponse(output_schema=cls.FIXED_SCHEMA)
+
+    @classmethod
+    def process(cls, params: ProcessParams[None], state: None, out: OutputCollector) -> None:
+        payload = api.portfolio_balance(credentials=_credentials(params, "portfolio_balance"))
+        out.emit(batch_from_rows(flatten_portfolio_balance(payload), params.output_schema))
+        out.finish()
+
+
 ACCOUNT_FUNCTIONS: list[type] = [
     MarginPositionsFunction,
     MarginBalanceFunction,
     MarginRiskFunction,
     MarginFundingHistoryFunction,
+    MarginFillsFunction,
+    PortfolioPositionsFunction,
+    PortfolioFillsFunction,
+    PortfolioSettlementsFunction,
+    PortfolioBalanceFunction,
 ]

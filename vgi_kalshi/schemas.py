@@ -579,11 +579,11 @@ def flatten_candlesticks(ticker: str, candles: Sequence[dict[str, Any]]) -> list
 
     def ohlc(candle: dict[str, Any], group: str) -> dict[str, Any]:
         block = candle.get(group) or {}
+        # Live candles use ``close_dollars``; the /historical archive uses bare ``close``
+        # (same units, dollars).
         return {
-            f"{group}_open_dollars": block.get("open_dollars"),
-            f"{group}_high_dollars": block.get("high_dollars"),
-            f"{group}_low_dollars": block.get("low_dollars"),
-            f"{group}_close_dollars": block.get("close_dollars"),
+            f"{group}_{k}_dollars": block.get(f"{k}_dollars", block.get(k))
+            for k in ("open", "high", "low", "close")
         }
 
     rows: list[dict[str, Any]] = []
@@ -591,8 +591,8 @@ def flatten_candlesticks(ticker: str, candles: Sequence[dict[str, Any]]) -> list
         row: dict[str, Any] = {
             "ticker": ticker,
             "end_period_ts": candle.get("end_period_ts"),
-            "volume_fp": candle.get("volume_fp"),
-            "open_interest_fp": candle.get("open_interest_fp"),
+            "volume_fp": candle.get("volume_fp", candle.get("volume")),
+            "open_interest_fp": candle.get("open_interest_fp", candle.get("open_interest")),
         }
         for group in ("price", "yes_bid", "yes_ask"):
             row.update(ohlc(candle, group))
@@ -845,6 +845,45 @@ MARGIN_FUNDING_SCHEMA = pa.schema(
 )
 
 
+MARGIN_FILL_SCHEMA = pa.schema(
+    [
+        field("fill_id", pa.string(), "Unique id of this fill."),
+        field("order_id", pa.string(), "Order the fill belongs to; one order can fill in several pieces."),
+        field("ticker", pa.string(), "Perp market ticker."),
+        field("created_time", TIMESTAMP, "When the fill happened."),
+        field("side", pa.string(), "Book side of your order: 'bid' (you bought) or 'ask' (you sold)."),
+        field(
+            "action",
+            pa.string(),
+            "'buy' for a bid fill, 'sell' for an ask fill. Derived, not in the payload.",
+        ),
+        field("count", COUNT, "Contracts filled."),
+        field("price", ACCOUNT_DOLLARS, "Fill price." + _PER_CONTRACT),
+        field(
+            "entry_price",
+            ACCOUNT_DOLLARS,
+            "Your position's entry price used for this fill's realized P&L." + _PER_CONTRACT,
+        ),
+        field("realized_pnl", ACCOUNT_DOLLARS, "P&L this fill realized, in dollars, before fees."),
+        field("fee", ACCOUNT_DOLLARS, "Fee charged on this fill, in dollars."),
+        field("is_taker", pa.bool_(), "True when this fill took liquidity."),
+        field("order_source", pa.string(), "'user' or 'system' (e.g. a liquidation), when Kalshi says."),
+    ]
+)
+
+
+def flatten_margin_fills(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Kalshi's ``MarginFill`` rows; ``fees`` becomes ``fee`` and the book side gets a buy/sell action."""
+    return [
+        {
+            **row,
+            "action": {"bid": "buy", "ask": "sell"}.get(row.get("side") or ""),
+            "fee": row.get("fees"),
+        }
+        for row in rows
+    ]
+
+
 def flatten_margin_balance(payload: dict[str, Any]) -> list[dict[str, Any]]:
     """One row per subaccount, with the account-wide settled funds on each."""
     settled = payload.get("settled_funds")
@@ -864,3 +903,195 @@ def flatten_margin_risk(payload: dict[str, Any]) -> list[dict[str, Any]]:
 def flatten_margin_funding(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
     """Kalshi names the subaccount ``subaccount_number`` here and ``subaccount`` elsewhere; unify it."""
     return [{**row, "subaccount": row.get("subaccount_number")} for row in rows]
+
+
+# --------------------------------------------------------------------------
+# Event-contract portfolio (your own positions, fills, settlements, balance)
+# --------------------------------------------------------------------------
+#
+# Kalshi sends these as fixed-point strings with unit suffixes (``position_fp``,
+# ``market_exposure_dollars``) and, in a few places, integer cents. The flatten
+# functions below rename them to the plain column names and convert cents to
+# dollars, so every money column here is in dollars.
+
+_SIGNED_POSITION = "Signed contract count: positive = YES held, negative = NO held (Kalshi's convention)."
+
+PORTFOLIO_POSITION_SCHEMA = pa.schema(
+    [
+        field("ticker", pa.string(), "Market ticker, e.g. 'KXAAAGASW-26NOV23-3.6400'."),
+        field(
+            "event_ticker",
+            pa.string(),
+            "Event the market belongs to: the ticker without its last segment. Derived, not in the payload.",
+        ),
+        field("position", COUNT, _SIGNED_POSITION),
+        field("side", pa.string(), "'yes', 'no' or 'flat', from the sign of position."),
+        field("contracts", COUNT, "Absolute number of contracts held."),
+        field("market_exposure", ACCOUNT_DOLLARS, "Cost basis of the open position, in dollars."),
+        field(
+            "total_traded", ACCOUNT_DOLLARS, "Dollar value traded in this market over the position's life."
+        ),
+        field("realized_pnl", ACCOUNT_DOLLARS, "Realized profit and loss in dollars, before fees."),
+        field("fees_paid", ACCOUNT_DOLLARS, "Fees paid on this market, in dollars."),
+        field("last_updated", TIMESTAMP, "When Kalshi last changed this position."),
+    ]
+)
+
+PORTFOLIO_FILL_SCHEMA = pa.schema(
+    [
+        field("fill_id", pa.string(), "Unique id of this fill."),
+        field("order_id", pa.string(), "Order the fill belongs to; one order can fill in several pieces."),
+        field("trade_id", pa.string(), "Exchange trade id."),
+        field("ticker", pa.string(), "Market ticker."),
+        field("created_time", TIMESTAMP, "When the fill happened."),
+        field("side", pa.string(), "Contract side bought or sold: 'yes' or 'no'."),
+        field("action", pa.string(), "'buy' or 'sell'."),
+        field("count", COUNT, "Contracts filled."),
+        field(
+            "price", DOLLARS, "Price per contract of the side traded (yes_price for YES, no_price for NO)."
+        ),
+        field("yes_price", DOLLARS, "YES price of the fill, dollars per contract."),
+        field("no_price", DOLLARS, "NO price of the fill, dollars per contract (1 - yes_price)."),
+        field("fee", ACCOUNT_DOLLARS, "Fee charged on this fill, in dollars."),
+        field("is_taker", pa.bool_(), "True when this fill took liquidity."),
+        field("subaccount", pa.int32(), "Subaccount the fill was booked to."),
+    ]
+)
+
+PORTFOLIO_SETTLEMENT_SCHEMA = pa.schema(
+    [
+        field("ticker", pa.string(), "Market ticker."),
+        field("event_ticker", pa.string(), "Event ticker."),
+        field("settled_time", TIMESTAMP, "When the market settled."),
+        field("market_result", pa.string(), "Outcome: 'yes', 'no' (or 'void'/'scalar' where applicable)."),
+        field("yes_count", COUNT, "YES contracts held at settlement."),
+        field("no_count", COUNT, "NO contracts held at settlement."),
+        field(
+            "yes_total_cost", ACCOUNT_DOLLARS, "What the YES contracts held at settlement cost, in dollars."
+        ),
+        field("no_total_cost", ACCOUNT_DOLLARS, "What the NO contracts held at settlement cost, in dollars."),
+        field(
+            "revenue", ACCOUNT_DOLLARS, "Paid out at settlement, in dollars (Kalshi sends cents; converted)."
+        ),
+        field("fee", ACCOUNT_DOLLARS, "Fees attributed to this market, in dollars."),
+        field(
+            "pnl",
+            ACCOUNT_DOLLARS,
+            "revenue - yes_total_cost - no_total_cost - fee. Derived, not in the payload; NULL when both "
+            "YES and NO were held (paired contracts pay out outside this row).",
+        ),
+    ]
+)
+
+PORTFOLIO_BALANCE_SCHEMA = pa.schema(
+    [
+        field("balance", ACCOUNT_DOLLARS, "Cash available, in dollars."),
+        field("portfolio_value", ACCOUNT_DOLLARS, "Current value of open positions, in dollars."),
+        field("updated", TIMESTAMP, "When Kalshi computed the balance."),
+    ]
+)
+
+
+def _cents(value: Any) -> Decimal | None:
+    """Integer cents (or a numeric string of them) as dollars; None when unparseable."""
+    parsed = to_decimal(value)
+    return None if parsed is None else parsed / 100
+
+
+def flatten_portfolio_positions(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Kalshi's ``market_positions`` rows, renamed and with side/contracts derived from the signed count."""
+    out = []
+    for row in rows:
+        position = to_decimal(row.get("position_fp", row.get("position")))
+        ticker = row.get("ticker")
+        out.append(
+            {
+                "ticker": ticker,
+                "event_ticker": ticker.rsplit("-", 1)[0]
+                if isinstance(ticker, str) and "-" in ticker
+                else None,
+                "position": position,
+                "side": None
+                if position is None
+                else ("yes" if position > 0 else "no" if position < 0 else "flat"),
+                "contracts": None if position is None else abs(position),
+                "market_exposure": row.get("market_exposure_dollars"),
+                "total_traded": row.get("total_traded_dollars"),
+                "realized_pnl": row.get("realized_pnl_dollars"),
+                "fees_paid": row.get("fees_paid_dollars"),
+                "last_updated": row.get("last_updated_ts"),
+            }
+        )
+    return out
+
+
+def flatten_portfolio_fills(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Fills renamed to plain columns; ``price`` is the price of the side actually traded."""
+    out = []
+    for row in rows:
+        yes, no = row.get("yes_price_dollars"), row.get("no_price_dollars")
+        out.append(
+            {
+                "fill_id": row.get("fill_id"),
+                "order_id": row.get("order_id"),
+                "trade_id": row.get("trade_id"),
+                "ticker": row.get("ticker") or row.get("market_ticker"),
+                "created_time": row.get("created_time") or row.get("ts"),
+                "side": row.get("side"),
+                "action": row.get("action"),
+                "count": row.get("count_fp", row.get("count")),
+                "price": no if row.get("side") == "no" else yes,
+                "yes_price": yes,
+                "no_price": no,
+                "fee": row.get("fee_cost"),
+                "is_taker": row.get("is_taker"),
+                "subaccount": row.get("subaccount_number"),
+            }
+        )
+    return out
+
+
+def flatten_portfolio_settlements(rows: Sequence[dict[str, Any]]) -> list[dict[str, Any]]:
+    """Settlements renamed, ``revenue`` converted from cents, and P&L derived."""
+    out = []
+    for row in rows:
+        revenue = _cents(row.get("revenue"))
+        yes_cost = to_decimal(row.get("yes_total_cost_dollars"))
+        no_cost = to_decimal(row.get("no_total_cost_dollars"))
+        fee = to_decimal(row.get("fee_cost"))
+        parts = (revenue, yes_cost, no_cost, fee)
+        yes_n = to_decimal(row.get("yes_count_fp", row.get("yes_count")))
+        no_n = to_decimal(row.get("no_count_fp", row.get("no_count")))
+        paired = None if yes_n is None or no_n is None else min(yes_n, no_n)
+        out.append(
+            {
+                "ticker": row.get("ticker"),
+                "event_ticker": row.get("event_ticker"),
+                "settled_time": row.get("settled_time"),
+                "market_result": row.get("market_result"),
+                "yes_count": row.get("yes_count_fp", row.get("yes_count")),
+                "no_count": row.get("no_count_fp", row.get("no_count")),
+                "yes_total_cost": yes_cost,
+                "no_total_cost": no_cost,
+                "revenue": revenue,
+                "fee": fee,
+                # Held both sides: YES/NO pairs pay out outside this row (verified live 2026-11-18: a paired
+                # market showed revenue 0), so a P&L derived from it would be wrong. Leave it NULL.
+                "pnl": None
+                if any(p is None for p in parts) or (paired is not None and paired > 0)
+                else revenue - yes_cost - no_cost - fee,  # type: ignore[operator]
+            }
+        )
+    return out
+
+
+def flatten_portfolio_balance(payload: dict[str, Any]) -> list[dict[str, Any]]:
+    """One row. ``balance_dollars`` is preferred; ``balance`` and ``portfolio_value`` are cents."""
+    balance = payload.get("balance_dollars")
+    return [
+        {
+            "balance": balance if balance is not None else _cents(payload.get("balance")),
+            "portfolio_value": _cents(payload.get("portfolio_value")),
+            "updated": payload.get("updated_ts"),
+        }
+    ]

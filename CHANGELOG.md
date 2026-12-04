@@ -1,5 +1,16 @@
 # Changelog
 
+## 1.6.0 (2026-12-04)
+
+- Read-only event-contract portfolio functions for the key holder's own account (signed, never cached):
+  `portfolio_positions()`, `portfolio_fills()`, `portfolio_settlements()` (cursor-paged) and
+  `portfolio_balance()`.
+- `margin_fills()`: the key holder's perps fills (Kalshi `GET /margin/fills`), cursor-paged.
+- The read-only guard pins the credentialed allowlist to exactly these GETs plus the existing
+  `/margin/positions`, `/margin/balance`, `/margin/risk` and `/margin/funding_history`; order entry
+  (`/portfolio/orders`, `/margin/orders`, ...) stays refused, with tests.
+- README: the account reads are described (it said no account endpoints were exposed).
+
 ## 1.5.1 (2026-11-29)
 
 - Container image `ghcr.io/query-farm/vgi-kalshi` (Dockerfile + docker-entrypoint.sh): HTTP on `$PORT`

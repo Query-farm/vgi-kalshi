@@ -19,11 +19,13 @@ from cryptography.hazmat.primitives.asymmetric import ed25519
 from vgi_kalshi import auth, kalshi_api
 from vgi_kalshi.schemas import (
     MARGIN_BALANCE_SCHEMA,
+    MARGIN_FILL_SCHEMA,
     MARGIN_FUNDING_SCHEMA,
     MARGIN_POSITION_SCHEMA,
     MARGIN_RISK_SCHEMA,
     batch_from_rows,
     flatten_margin_balance,
+    flatten_margin_fills,
     flatten_margin_funding,
     flatten_margin_risk,
 )
@@ -98,11 +100,44 @@ FUNDING = {
         }
     ]
 }
+FILLS = {
+    "fills": [
+        {
+            "fill_id": "f1",
+            "order_id": "o1",
+            "ticker": "KXHHGASFUTURE",
+            "is_taker": False,
+            "side": "bid",
+            "count": "570.00",
+            "price": "0.3505",
+            "entry_price": "0.3676",
+            "fees": "0.0080",
+            "realized_pnl": "9.8020",
+            "created_time": "2026-12-02T19:13:01.752108Z",
+        },
+        {
+            "fill_id": "f2",
+            "order_id": "o2",
+            "ticker": "KXGOLDPERP",
+            "is_taker": True,
+            "side": "ask",
+            "count": "10.00",
+            "price": "3.8600",
+            "entry_price": "3.8600",
+            "fees": "0.0050",
+            "realized_pnl": "0.0000",
+            "created_time": "2026-12-02T19:14:00Z",
+            "order_source": "user",
+        },
+    ],
+    "cursor": "",
+}
 BODIES = {
     "/trade-api/v2/margin/positions": POSITIONS,
     "/trade-api/v2/margin/balance": BALANCE,
     "/trade-api/v2/margin/risk": RISK,
     "/trade-api/v2/margin/funding_history": FUNDING,
+    "/trade-api/v2/margin/fills": FILLS,
 }
 
 
@@ -220,6 +255,32 @@ class TestShaping:
         assert row["funding_amount"] == Decimal("0.508962")
         assert row["funding_time"].isoformat() == "2026-11-16T15:00:00+00:00"
         assert row["funding_rate"] == pytest.approx(0.000132)
+
+    def test_fills_derive_action_and_rename_fees(self) -> None:
+        rows = batch_from_rows(flatten_margin_fills(FILLS["fills"]), MARGIN_FILL_SCHEMA).to_pylist()
+        assert [r["action"] for r in rows] == ["buy", "sell"]
+        assert rows[0]["fee"] == Decimal("0.0080")
+        assert rows[0]["realized_pnl"] == Decimal("9.8020")
+        assert rows[0]["count"] == Decimal("570.00")
+        assert rows[0]["created_time"].isoformat() == "2026-12-02T19:13:01.752108+00:00"
+        assert rows[1]["order_source"] == "user"
+
+    def test_fills_page_is_signed_and_sends_time_bounds(
+        self, creds: auth.Credentials, recorder: tuple[httpx.Client, list[httpx.Request]]
+    ) -> None:
+        client, seen = recorder
+        rows, cursor = kalshi_api.account_page(
+            "/margin/fills",
+            "fills",
+            {"min_ts": 1764700000, "max_ts": None},
+            cursor=None,
+            function="margin_fills",
+            credentials=creds,
+            client=client,
+        )
+        assert len(rows) == 2 and cursor is None
+        assert seen[0].method == "GET" and "KALSHI-ACCESS-SIGNATURE" in seen[0].headers
+        assert dict(seen[0].url.params)["min_ts"] == "1764700000"
 
     def test_an_empty_account_is_an_empty_batch(self) -> None:
         assert batch_from_rows([], MARGIN_POSITION_SCHEMA).num_rows == 0
