@@ -24,6 +24,33 @@ tasks:
     Sums funding_amount from margin_funding_history() (positive = received) over its default 30 days or an
     explicit start_date, and reads account_equity from margin_balance().
   unordered: true
+# The three account tasks below also need the `kalshi` secret; portfolio_* are the event-contract
+# reads, margin_fills the perps fills.
+- name: event_positions_and_cash
+  reference_sql: >-
+    SELECT ticker, side, contracts, market_exposure FROM kalshi.main.portfolio_positions() WHERE contracts > 0;
+    SELECT balance, portfolio_value FROM kalshi.main.portfolio_balance()
+  success_criteria: >-
+    Uses portfolio_positions() for holdings (side and contracts, skipping closed rows with zero contracts)
+    and portfolio_balance() for cash and portfolio value, not the perps margin_* functions.
+  unordered: true
+- name: event_settlement_pnl
+  reference_sql: >-
+    SELECT ticker, pnl FROM kalshi.main.portfolio_settlements(); SELECT sum(pnl) FROM
+    kalshi.main.portfolio_settlements()
+  success_criteria: >-
+    Reads pnl (after fees) from portfolio_settlements() per market and sums it; does not rebuild P&L from
+    fills or confuse it with revenue.
+  unordered: true
+- name: recent_fills_both_books
+  reference_sql: >-
+    SELECT 'event' AS book, ticker, created_time, price, count, fee FROM kalshi.main.portfolio_fills() UNION ALL
+    SELECT 'perp', ticker, created_time, price, count, fee FROM kalshi.main.margin_fills() ORDER BY created_time
+    DESC LIMIT 20
+  success_criteria: >-
+    Combines portfolio_fills() (event contracts) with margin_fills() (perps) and orders by created_time,
+    showing price, count and fee.
+  unordered: true
 - name: find_a_series
   reference_sql: >-
     SELECT ticker, title FROM kalshi.main.series WHERE category = 'Crypto' ORDER BY ticker LIMIT 10

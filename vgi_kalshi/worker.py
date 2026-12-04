@@ -183,6 +183,27 @@ _AGENT_TEST_TASKS = json.dumps(
             ),
         },
         {
+            "name": "event_positions_and_cash",
+            "prompt": (
+                "Using my Kalshi API key, which event contracts do I hold right now, on which side and how "
+                "many, and how much cash and portfolio value does the account show?"
+            ),
+        },
+        {
+            "name": "event_settlement_pnl",
+            "prompt": (
+                "Using my Kalshi API key, what was my profit or loss on each event-contract market that "
+                "settled, after fees, and in total?"
+            ),
+        },
+        {
+            "name": "recent_fills_both_books",
+            "prompt": (
+                "Using my Kalshi API key, list my most recent fills, both event contracts and perpetual "
+                "futures, with price, size and fee."
+            ),
+        },
+        {
             "name": "find_a_series",
             "prompt": "Which Kalshi series cover crypto? List a few of their tickers and titles.",
         },
